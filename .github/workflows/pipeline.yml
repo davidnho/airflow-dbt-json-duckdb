@@ -3,7 +3,7 @@ name: Airflow + dbt JSON/DuckDB Pipeline
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 2 * * *" # 10:00 AM Philippines time (UTC+8)
+    - cron: "0 2 * * *" # Daily at 10:00 AM Philippines time (UTC+8)
   push:
     branches: [master]
     paths:
@@ -83,3 +83,72 @@ jobs:
             data/warehouse/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Email pipeline outputs
+        if: success()
+        env:
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: noelsdavid@gmail.com
+        run: |
+          python - <<'PY'
+          import os
+          import smtplib
+          from email.message import EmailMessage
+          from pathlib import Path
+
+          sender = os.environ.get("MAIL_USERNAME", "").strip()
+          password = os.environ.get("MAIL_PASSWORD", "").strip()
+          recipient = os.environ["MAIL_TO"].strip()
+
+          missing = [
+              name for name, value in (
+                  ("MAIL_USERNAME", sender),
+                  ("MAIL_PASSWORD", password),
+              ) if not value
+          ]
+          if missing:
+              raise RuntimeError(
+                  "Missing GitHub Actions secret(s): " + ", ".join(missing)
+                  + ". Add them in this repository under Settings > Secrets and variables > Actions."
+              )
+
+          root = Path("data")
+          candidates = [
+              root / "bronze",
+              root / "gold",
+              root / "warehouse",
+          ]
+          files = sorted(
+              path for folder in candidates if folder.exists()
+              for path in folder.rglob("*") if path.is_file()
+          )
+          if not files:
+              raise RuntimeError("Pipeline completed but no output files were found to email.")
+
+          message = EmailMessage()
+          message["Subject"] = "Airflow + dbt JSON/DuckDB Pipeline - Daily Results"
+          message["From"] = sender
+          message["To"] = recipient
+          message.set_content(
+              "Your daily Airflow + dbt JSON/DuckDB pipeline completed successfully. "
+              "The generated Bronze, Gold and DuckDB output files are attached.\n\n"
+              "Files: " + ", ".join(path.name for path in files)
+          )
+
+          for path in files:
+              suffix = path.suffix.lower()
+              maintype, subtype = ("application", "json") if suffix in {".json", ".jsonl"} else ("application", "octet-stream")
+              message.add_attachment(
+                  path.read_bytes(),
+                  maintype=maintype,
+                  subtype=subtype,
+                  filename=str(path.relative_to(root)),
+              )
+
+          with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+              smtp.login(sender, password)
+              smtp.send_message(message)
+
+          print(f"Sent {len(files)} pipeline output file(s) to {recipient}")
+          PY
